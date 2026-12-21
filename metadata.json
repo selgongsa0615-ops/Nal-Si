@@ -1,0 +1,6 @@
+{
+  "name": "오늘날씨",
+  "description": "실시간 기온, 시간별·주간 예보, 미세먼지를 깔끔하게 확인하는 날씨 앱입니다.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
