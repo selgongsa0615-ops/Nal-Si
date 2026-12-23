@@ -502,33 +502,84 @@ async function startServer() {
     }
 
     const qLower = q.toLowerCase();
-    const localMatches = KOREAN_CITIES.filter(
-      (c) =>
-        c.name.toLowerCase().includes(qLower) ||
+    const qBase = qLower.replace(/[시군구]$/, '');
+    const localMatches = KOREAN_CITIES.filter((c) => {
+      const cName = c.name.toLowerCase();
+      return (
+        cName.includes(qLower) ||
+        (qBase.length >= 2 && cName === qBase) ||
         (c.region && c.region.toLowerCase().includes(qLower)) ||
-        c.country.toLowerCase().includes(qLower),
-    );
+        c.country.toLowerCase().includes(qLower)
+      );
+    });
 
     try {
-      const geoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=6&language=ko&format=json`;
-      const data = await fetchJsonWithTimeout(geoUrl, 5000);
-      const remoteMatches: CityLocation[] = Array.isArray(data?.results)
-        ? data.results.map((r: any) => ({
-            id: `om-${r.id ?? `${r.latitude}-${r.longitude}`}`,
-            name: String(r.name),
-            region: r.admin1 ? String(r.admin1) : undefined,
-            country: r.country ? String(r.country) : '',
-            lat: Number(r.latitude),
-            lon: Number(r.longitude),
-          }))
-        : [];
+      const queries = [q];
+      if (/[가-힣]/.test(q) && !/[시군구읍면동리]$/.test(q) && q.length >= 2 && q.length <= 5) {
+        queries.push(`${q}시`, `${q}군`, `${q}구`);
+      }
+
+      const payloads = await Promise.all(
+        queries.map((term) =>
+          fetchJsonWithTimeout(
+            `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(term)}&count=6&language=ko&format=json`,
+            5000,
+          ).catch(() => null),
+        ),
+      );
+
+      const ranked: {city: CityLocation; score: number; population: number}[] = [];
+      for (const data of payloads) {
+        if (!Array.isArray(data?.results)) continue;
+        for (const r of data.results) {
+          const admin1 = r.admin1 ? String(r.admin1).trim() : '';
+          const admin2 = r.admin2 ? String(r.admin2).trim() : '';
+          const name = String(r.name || '').trim();
+          const regionParts: string[] = [];
+          if (admin1) regionParts.push(admin1);
+          if (admin2 && admin2 !== admin1 && admin2 !== name) regionParts.push(admin2);
+
+          let score = 0;
+          const nameLower = name.toLowerCase();
+          if (r.country_code === 'KR') score += 1000;
+          if (nameLower === qLower) score += 400;
+          else if (
+            nameLower === `${qLower}시` ||
+            nameLower === `${qLower}군` ||
+            nameLower === `${qLower}구`
+          ) {
+            score += 450;
+          } else if (nameLower.startsWith(qLower)) {
+            score += 200;
+          }
+          if (Number(r.population) > 0) score += 150;
+
+          ranked.push({
+            city: {
+              id: `om-${r.id ?? `${r.latitude}-${r.longitude}`}`,
+              name,
+              region: regionParts.length > 0 ? regionParts.join(' ') : undefined,
+              country: r.country ? String(r.country) : '',
+              lat: Number(r.latitude),
+              lon: Number(r.longitude),
+            },
+            score,
+            population: Number(r.population) || 0,
+          });
+        }
+      }
+
+      ranked.sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        return b.population - a.population;
+      });
 
       const seen = new Set<string>();
       const merged: CityLocation[] = [];
-      for (const item of [...localMatches, ...remoteMatches]) {
-        const key = `${item.name}-${item.lat.toFixed(1)}-${item.lon.toFixed(1)}`;
-        if (!seen.has(key)) {
-          seen.add(key);
+      for (const item of [...localMatches, ...ranked.map((r) => r.city)]) {
+        const coordKey = `${item.lat.toFixed(2)}-${item.lon.toFixed(2)}`;
+        if (!seen.has(coordKey)) {
+          seen.add(coordKey);
           merged.push(item);
         }
       }

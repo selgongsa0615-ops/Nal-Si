@@ -19,6 +19,12 @@ interface CityLocation {
   lon: number;
 }
 
+interface RankedCity {
+  city: CityLocation;
+  score: number;
+  population: number;
+}
+
 const KOREAN_CITIES: CityLocation[] = [
   {id: 'kr-seoul', name: '서울', region: '서울특별시', country: '대한민국', lat: 37.5665, lon: 126.978},
   {id: 'kr-busan', name: '부산', region: '부산광역시', country: '대한민국', lat: 35.1796, lon: 129.0756},
@@ -46,6 +52,8 @@ const KOREAN_CITIES: CityLocation[] = [
   {id: 'kr-gyeongju', name: '경주', region: '경상북도', country: '대한민국', lat: 35.8562, lon: 129.2247},
   {id: 'kr-pohang', name: '포항', region: '경상북도', country: '대한민국', lat: 36.019, lon: 129.3435},
   {id: 'kr-changwon', name: '창원', region: '경상남도', country: '대한민국', lat: 35.228, lon: 128.6811},
+  {id: 'kr-miryang', name: '밀양', region: '경상남도', country: '대한민국', lat: 35.49333, lon: 128.74889},
+  {id: 'kr-gimhae', name: '김해', region: '경상남도', country: '대한민국', lat: 35.23417, lon: 128.8811},
   {id: 'kr-jinju', name: '진주', region: '경상남도', country: '대한민국', lat: 35.18, lon: 128.1076},
   {id: 'kr-gangnam', name: '강남구', region: '서울특별시', country: '대한민국', lat: 37.5172, lon: 127.0473},
   {id: 'jp-tokyo', name: '도쿄', region: '도쿄도', country: '일본', lat: 35.6762, lon: 139.6503},
@@ -91,6 +99,48 @@ async function fetchJsonWithTimeout(url: string, timeoutMs = 5000): Promise<any>
   }
 }
 
+function buildSearchQueries(q: string): string[] {
+  const queries = [q];
+  const hasHangul = /[가-힣]/.test(q);
+  const hasAdminSuffix = /[시군구읍면동리]$/.test(q);
+  if (hasHangul && !hasAdminSuffix && q.length >= 2 && q.length <= 5) {
+    // Open-Meteo stores many Korean municipalities with administrative suffixes (e.g., 밀양시, 김해시)
+    queries.push(`${q}시`, `${q}군`, `${q}구`);
+  }
+  return queries;
+}
+
+function formatRemoteRegion(r: any): string | undefined {
+  const admin1 = r.admin1 ? String(r.admin1).trim() : '';
+  const admin2 = r.admin2 ? String(r.admin2).trim() : '';
+  const name = String(r.name || '').trim();
+  const parts: string[] = [];
+  if (admin1) parts.push(admin1);
+  if (admin2 && admin2 !== admin1 && admin2 !== name) parts.push(admin2);
+  return parts.length > 0 ? parts.join(' ') : undefined;
+}
+
+function scoreRemoteResult(r: any, q: string): number {
+  let score = 0;
+  const name = String(r.name || '').trim();
+  const nameLower = name.toLowerCase();
+  const qLower = q.toLowerCase();
+
+  if (r.country_code === 'KR') score += 1000;
+  if (nameLower === qLower) score += 400;
+  else if (
+    nameLower === `${qLower}시` ||
+    nameLower === `${qLower}군` ||
+    nameLower === `${qLower}구`
+  ) {
+    score += 450;
+  } else if (nameLower.startsWith(qLower)) {
+    score += 200;
+  }
+  if (Number(r.population) > 0) score += 150;
+  return score;
+}
+
 export default async function handler(req: ApiRequest, res: ApiResponse) {
   if (req.method && req.method !== 'GET') {
     res.status(405).json({error: 'Method Not Allowed'});
@@ -104,33 +154,58 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   }
 
   const qLower = q.toLowerCase();
-  const localMatches = KOREAN_CITIES.filter(
-    (c) =>
-      c.name.toLowerCase().includes(qLower) ||
+  const qBase = qLower.replace(/[시군구]$/, '');
+  const localMatches = KOREAN_CITIES.filter((c) => {
+    const cName = c.name.toLowerCase();
+    return (
+      cName.includes(qLower) ||
+      (qBase.length >= 2 && cName === qBase) ||
       (c.region && c.region.toLowerCase().includes(qLower)) ||
-      c.country.toLowerCase().includes(qLower),
-  );
+      c.country.toLowerCase().includes(qLower)
+    );
+  });
 
   try {
-    const geoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=6&language=ko&format=json`;
-    const data = await fetchJsonWithTimeout(geoUrl, 5000);
-    const remoteMatches: CityLocation[] = Array.isArray(data?.results)
-      ? data.results.map((r: any) => ({
-          id: `om-${r.id ?? `${r.latitude}-${r.longitude}`}`,
-          name: String(r.name),
-          region: r.admin1 ? String(r.admin1) : undefined,
-          country: r.country ? String(r.country) : '',
-          lat: Number(r.latitude),
-          lon: Number(r.longitude),
-        }))
-      : [];
+    const queries = buildSearchQueries(q);
+    const payloads = await Promise.all(
+      queries.map((term) =>
+        fetchJsonWithTimeout(
+          `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(term)}&count=6&language=ko&format=json`,
+          5000,
+        ).catch(() => null),
+      ),
+    );
+
+    const ranked: RankedCity[] = [];
+    for (const data of payloads) {
+      if (!Array.isArray(data?.results)) continue;
+      for (const r of data.results) {
+        ranked.push({
+          city: {
+            id: `om-${r.id ?? `${r.latitude}-${r.longitude}`}`,
+            name: String(r.name),
+            region: formatRemoteRegion(r),
+            country: r.country ? String(r.country) : '',
+            lat: Number(r.latitude),
+            lon: Number(r.longitude),
+          },
+          score: scoreRemoteResult(r, q),
+          population: Number(r.population) || 0,
+        });
+      }
+    }
+
+    ranked.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return b.population - a.population;
+    });
 
     const seen = new Set<string>();
     const merged: CityLocation[] = [];
-    for (const item of [...localMatches, ...remoteMatches]) {
-      const key = `${item.name}-${item.lat.toFixed(1)}-${item.lon.toFixed(1)}`;
-      if (!seen.has(key)) {
-        seen.add(key);
+    for (const item of [...localMatches, ...ranked.map((r) => r.city)]) {
+      const coordKey = `${item.lat.toFixed(2)}-${item.lon.toFixed(2)}`;
+      if (!seen.has(coordKey)) {
+        seen.add(coordKey);
         merged.push(item);
       }
     }
